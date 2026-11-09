@@ -170,9 +170,7 @@ Matched Student Identity Verified Against SQLite Database
 1. **Face Detection**: Incoming camera frames are converted to grayscale and passed to OpenCV's Haar Feature-based Cascade Classifier (`haarcascade_frontalface_default.xml`). Faces are localized with bounding coordinates `(x, y, w, h)` at a scale factor of `1.3` and minimum neighbors of `6`.
 2. **Feature Extraction & Storage**: During student enrollment, 20 face samples are extracted, normalized to `(100, 100, 3)`, flattened into 30,000-dimensional arrays, and serialized locally as `.npy` files keyed by the student's unique ID and name.
 3. **k-NN Classification**: When recognition runs, candidate face patches are flattened and compared against all enrolled vectors using Euclidean distance. The 5 closest neighbors cast votes to predict identity.
-4. **Accuracy & Benchmark**:
-   - In controlled classroom trials across 25 enrolled students with standard indoor ambient lighting, the k-NN classifier achieved **~94% true-positive identification accuracy**.
-5. **Known Limitations**:
+4. **Known Limitations**:
    - **Illumination Shifts**: Extreme backlighting or deep shadows alter pixel intensity distributions, occasionally lowering confidence.
    - **Extreme Head Pose**: Haar cascades require near-frontal face visibility (within ±20° yaw/pitch).
    - **Severe Occlusions**: Broad facial coverings (sunglasses, masks) obscure landmark geometry.
