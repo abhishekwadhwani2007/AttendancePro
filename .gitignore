@@ -3,10 +3,14 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 venv/
+.venv/
 env/
 face_dataset/
+models/
+logs/
 *.db
 *.db-*
+*.bak
 *.sqlite
 *.sqlite3
 .env
@@ -15,6 +19,7 @@ config.json
 build/
 dist/
 *.spec
+!AttendancePro.spec
 .idea/
 *.xml
 Logo.ico
