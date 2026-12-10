@@ -1,5 +1,6 @@
 numpy
 opencv-python
+onnxruntime
 pyttsx3
 customtkinter
 matplotlib
