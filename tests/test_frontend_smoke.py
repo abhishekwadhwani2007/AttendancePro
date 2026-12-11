@@ -44,24 +44,31 @@ class TestFrontendSmoke(unittest.TestCase):
             app.show_reports()
             app.show_classes()
             app.show_users()
+            app.show_create_user()
             app.show_audit_logs()
             app.show_settings()
+            app.show_change_password(forced=False)
             app.update()
 
             # Teacher view hides Users, Audit, Settings
-            db_logic.create_user("teacher", "Teach#123", "admin", "Teacher", class_ids=[1], actor=principal)
+            tid = db_logic.create_user("teacher", "Teach#123", "admin", "Teacher", class_ids=[1], actor=principal)
+            app._enter_session(principal)
+            app.show_assign_classes(tid, "Teacher")
+            app.update()
             teacher = db_logic.authenticate_user("teacher", "Teach#123")
             app._enter_session(teacher)
             app.update()
             self.assertNotIn("Users", app.nav_btns)
             self.assertNotIn("Settings", app.nav_btns)
 
-            # Student view renders read-only My Attendance portal
+            # Student view renders read-only My Attendance portal + forced password change inline
             sid, creds = db_logic.add_student_with_login(4001, 1, "Dev", 10, "A", "M", "999", 1, actor=principal)
             student_sess = db_logic.authenticate_user(creds["username"], creds["temp_password"])
             app._enter_session(student_sess)
             app.update()
             self.assertEqual(list(app.nav_btns.keys()), ["MyAttendance"])
+            app.show_student_portal()
+            app.update()
         finally:
             try:
                 app._stop_camera()

@@ -431,6 +431,7 @@ class FaceEngine:
         results = []
         for idx in keep:
             x1, y1, x2, y2, sc = pre_det[idx]
+            raw_box = np.array([x1, y1, x2, y2], dtype=np.float32)
             box = np.array(
                 [
                     max(0.0, x1),
@@ -440,7 +441,7 @@ class FaceEngine:
                 ],
                 dtype=np.float32,
             )
-            results.append({"bbox": box, "score": float(sc), "kps": kpss_all[idx]})
+            results.append({"bbox": box, "raw_bbox": raw_box, "score": float(sc), "kps": kpss_all[idx]})
 
         results.sort(
             key=lambda d: (d["bbox"][2] - d["bbox"][0]) * (d["bbox"][3] - d["bbox"][1]),
@@ -554,6 +555,53 @@ _ENGINE = FaceEngine()
 
 def get_face_engine() -> FaceEngine:
     return _ENGINE
+
+
+def validate_face_quality(
+    frame_bgr: np.ndarray,
+    detection: dict,
+    lmk_info: dict,
+    mode: str = "enroll",
+) -> tuple[bool, str]:
+    """Reject clipped half-faces, tiny faces, extreme sideways poses, and severe blur."""
+    h_img, w_img = frame_bgr.shape[:2]
+    raw_box = detection.get("raw_bbox", detection["bbox"])
+    rx1, ry1, rx2, ry2 = [float(v) for v in raw_box]
+    margin_tol = -6.0
+    if rx1 < margin_tol or ry1 < margin_tol or rx2 > (w_img - margin_tol) or ry2 > (h_img - margin_tol):
+        return False, "Show full face inside the frame"
+
+    kps = np.asarray(detection["kps"], dtype=np.float32).reshape(5, 2)
+    kps_margin = 12.0
+    if (
+        np.any(kps[:, 0] < kps_margin)
+        or np.any(kps[:, 0] > w_img - kps_margin)
+        or np.any(kps[:, 1] < kps_margin)
+        or np.any(kps[:, 1] > h_img - kps_margin)
+    ):
+        return False, "Center full face inside the frame"
+
+    bx1, by1, bx2, by2 = [float(v) for v in detection["bbox"]]
+    bw = bx2 - bx1
+    bh = by2 - by1
+    if bw < max(85.0, 0.13 * w_img) or bh < max(85.0, 0.15 * h_img):
+        return False, "Move closer to the camera"
+
+    yaw = abs(float(lmk_info.get("yaw_ratio", 0.0)))
+    max_yaw = 0.42 if mode == "enroll" else 0.55
+    if yaw > max_yaw:
+        return False, "Look straight at the camera"
+
+    if mode == "enroll":
+        crop = frame_bgr[max(0, int(by1)) : min(h_img, int(by2)), max(0, int(bx1)) : min(w_img, int(bx2))]
+        if crop.size == 0:
+            return False, "Show full face inside the frame"
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if sharpness < 25.0:
+            return False, "Hold still — image is too blurry"
+
+    return True, "OK"
 
 
 # ── Campus Presence Verification (Terminal + Wi-Fi BSSID + Ethernet LAN) ──────
@@ -999,9 +1047,19 @@ class CameraSession:
                     )
 
                 x1, y1, x2, y2 = [int(v) for v in bbox]
+                quality_ok, quality_msg = validate_face_quality(frame, primary, lmk_info, mode=self.mode)
 
                 if self.mode == "enroll":
-                    if not liveness_ok:
+                    if not quality_ok:
+                        _draw_rounded_rect(frame, (x1, y1), (x2, y2), (0, 165, 255), 2)
+                        cv2.putText(frame, quality_msg, (x1, max(24, y1 - 10)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 165, 255), 2)
+                        with self._lock:
+                            self._state["liveness_score"] = live_score
+                            self._state["liveness_ok"] = False
+                            self._state["status_text"] = quality_msg
+                            self._state["status_kind"] = "warning"
+                    elif not liveness_ok:
                         _draw_rounded_rect(frame, (x1, y1), (x2, y2), (68, 68, 239), 2)
                         cv2.putText(frame, f"Spoof / Hold Still ({live_score:.2f})", (x1, max(24, y1 - 10)),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.65, (68, 68, 239), 2)
@@ -1062,49 +1120,59 @@ class CameraSession:
                 else:
                     # Attendance mode
                     dwell_pct = 0.0
-                    emb, _ = self._engine.extract_embedding(frame, kps)
-                    matched, score = cosine_similarity_match(emb, self._gallery, threshold=rec_thresh)
-
-                    if not liveness_ok:
+                    if not quality_ok:
                         self._dwell_student_id = None
                         self._dwell_start = None
-                        box_col = (68, 68, 239)
-                        label = f"SPOOF CHECK ({live_score:.2f})"
-                        status_txt = "Anti-spoof alert: real live student required"
-                        status_kind = "error"
-                    elif not matched:
-                        self._dwell_student_id = None
-                        self._dwell_start = None
+                        matched = None
+                        score = 0.0
                         box_col = (0, 165, 255)
-                        label = f"Unknown ({score:.2f})"
-                        status_txt = "Face not recognized in enrolled roster"
+                        label = quality_msg
+                        status_txt = quality_msg
                         status_kind = "warning"
                     else:
-                        sid = matched["student_id"]
-                        already = sid in self._marked_ids
-                        if already:
-                            self._dwell_student_id = sid
-                            self._dwell_start = None
-                            box_col = (16, 185, 129)
-                            label = f"{matched['name']} [Marked]"
-                            status_txt = f"{matched['name']} already marked today"
-                            status_kind = "success"
-                            dwell_pct = 1.0
-                        else:
-                            if self._dwell_student_id != sid:
-                                self._dwell_student_id = sid
-                                self._dwell_start = now
-                            elapsed = now - (self._dwell_start or now)
-                            dwell_pct = min(1.0, elapsed / dwell_target)
-                            box_col = (246, 92, 139) if dwell_pct < 1.0 else (16, 185, 129)
-                            label = f"{matched['name']} ({score:.2f}) {int(dwell_pct * 100)}%"
-                            status_txt = f"Verifying {matched['name']} ({elapsed:.1f}s / {dwell_target:.1f}s)..."
-                            status_kind = "info"
+                        emb, _ = self._engine.extract_embedding(frame, kps)
+                        matched, score = cosine_similarity_match(emb, self._gallery, threshold=rec_thresh)
 
-                            if auto_mark and dwell_pct >= 1.0:
-                                ok_mark, msg = self._commit_attendance(matched, live_score, method="auto_verified")
-                                status_txt = msg
-                                status_kind = "success" if ok_mark else "warning"
+                        if not liveness_ok:
+                            self._dwell_student_id = None
+                            self._dwell_start = None
+                            box_col = (68, 68, 239)
+                            label = f"SPOOF CHECK ({live_score:.2f})"
+                            status_txt = "Anti-spoof alert: real live student required"
+                            status_kind = "error"
+                        elif not matched:
+                            self._dwell_student_id = None
+                            self._dwell_start = None
+                            box_col = (0, 165, 255)
+                            label = f"Unknown ({score:.2f})"
+                            status_txt = "Face not recognized in enrolled roster"
+                            status_kind = "warning"
+                        else:
+                            sid = matched["student_id"]
+                            already = sid in self._marked_ids
+                            if already:
+                                self._dwell_student_id = sid
+                                self._dwell_start = None
+                                box_col = (16, 185, 129)
+                                label = f"{matched['name']} [Marked]"
+                                status_txt = f"{matched['name']} already marked today"
+                                status_kind = "success"
+                                dwell_pct = 1.0
+                            else:
+                                if self._dwell_student_id != sid:
+                                    self._dwell_student_id = sid
+                                    self._dwell_start = now
+                                elapsed = now - (self._dwell_start or now)
+                                dwell_pct = min(1.0, elapsed / dwell_target)
+                                box_col = (246, 92, 139) if dwell_pct < 1.0 else (16, 185, 129)
+                                label = f"{matched['name']} ({score:.2f}) {int(dwell_pct * 100)}%"
+                                status_txt = f"Verifying {matched['name']} ({elapsed:.1f}s / {dwell_target:.1f}s)..."
+                                status_kind = "info"
+
+                                if auto_mark and dwell_pct >= 1.0:
+                                    ok_mark, msg = self._commit_attendance(matched, live_score, method="auto_verified")
+                                    status_txt = msg
+                                    status_kind = "success" if ok_mark else "warning"
 
                     with self._lock:
                         self._state["dwell_progress"] = dwell_pct

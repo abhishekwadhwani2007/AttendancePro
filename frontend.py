@@ -268,6 +268,29 @@ class AttendanceProApp(ctk.CTk):
                 "local_ip": "",
                 "gateway_mac": "",
             }
+        self._update_sidebar_campus_badge()
+
+    def _update_sidebar_campus_badge(self):
+        lbl = getattr(self, "_sb_campus_lbl", None)
+        if lbl is None:
+            return
+        try:
+            if not lbl.winfo_exists():
+                return
+            cv = self.campus_status.get("campus_verified", False)
+            c_col = C["green"] if cv else (C["red"] if self.campus_status.get("enforcement") == "strict" else C["gold"])
+            c_txt = "● On Campus" if cv else "● Campus Unverified"
+            lbl.configure(text=c_txt, text_color=c_col)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _fit_cam_size(img: Image.Image, max_w: int = 640, max_h: int = 480) -> tuple[int, int]:
+        iw, ih = img.size
+        if iw <= 0 or ih <= 0:
+            return max_w, max_h
+        scale = min(max_w / iw, max_h / ih)
+        return max(1, int(iw * scale)), max(1, int(ih * scale))
 
     def _stop_camera(self):
         if self._cam_after_id is not None:
@@ -450,8 +473,8 @@ class AttendanceProApp(ctk.CTk):
         self._refresh_campus_status()
         self._build_shell()
         if session.get("must_change_password"):
-            self._prompt_change_password(forced=True)
-        if session["role"] == "user":
+            self.show_change_password(forced=True)
+        elif session["role"] == "user":
             self.show_student_portal()
         else:
             self.show_dashboard()
@@ -544,7 +567,8 @@ class AttendanceProApp(ctk.CTk):
         cv = self.campus_status.get("campus_verified", False)
         c_col = C["green"] if cv else (C["red"] if self.campus_status.get("enforcement") == "strict" else C["gold"])
         c_txt = "● On Campus" if cv else "● Campus Unverified"
-        ctk.CTkLabel(fi, text=c_txt, font=TINY, text_color=c_col, anchor="w").pack(fill="x", pady=(0, 8))
+        self._sb_campus_lbl = ctk.CTkLabel(fi, text=c_txt, font=TINY, text_color=c_col, anchor="w")
+        self._sb_campus_lbl.pack(fill="x", pady=(0, 8))
 
         btn_row = ctk.CTkFrame(fi, fg_color="transparent")
         btn_row.pack(fill="x")
@@ -554,7 +578,7 @@ class AttendanceProApp(ctk.CTk):
             height=30,
             width=92,
             font=TINY,
-            command=lambda: self._prompt_change_password(forced=False),
+            command=lambda: self.show_change_password(forced=False),
         ).pack(side="left")
         GhostBtn(
             btn_row,
@@ -603,45 +627,60 @@ class AttendanceProApp(ctk.CTk):
         inner.pack(padx=36, pady=28)
         return inner
 
-    def _prompt_change_password(self, forced: bool = False):
-        win = ctk.CTkToplevel(self)
-        win.title("Change Password")
-        win.configure(fg_color=C["main"])
-        win.resizable(False, False)
-        win.transient(self)
-        win.grab_set()
-        self._style_window(win, 420, 340)
+    def show_change_password(self, forced: bool = False):
+        self._clear()
+        for btn in self.nav_btns.values():
+            btn.configure(state="disabled" if forced else "normal")
+        page = self._page(scrollable=True)
+        title = "Change Temporary Password" if forced else "Change Password"
+        form = self._form(page, title)
+
         if forced:
-            win.protocol("WM_DELETE_WINDOW", lambda: Toast(self, "Please change your temporary password", "warning"))
+            ctk.CTkLabel(
+                form,
+                text="You must update your temporary password before continuing.",
+                font=SMALL,
+                text_color=C["gold"],
+            ).pack(anchor="w", pady=(0, 14))
 
-        card = Card(win)
-        card.pack(fill="both", expand=True, padx=18, pady=18)
-        ctk.CTkLabel(
-            card,
-            text="Change Temporary Password" if forced else "Change Password",
-            font=HEAD,
-            text_color=C["white"],
-        ).pack(pady=(20, 14))
+        ctk.CTkLabel(form, text="Current Password", font=BOLD, text_color=C["white"]).pack(anchor="w")
+        old_e = Field(form, show="*", placeholder_text="Enter current password", width=360)
+        old_e.pack(anchor="w", pady=(4, 12))
 
-        old_e = Field(card, show="*", placeholder_text="Current password", width=330)
-        old_e.pack(pady=6)
-        new_e = Field(card, show="*", placeholder_text="New password (min 6 chars)", width=330)
-        new_e.pack(pady=6)
-        cfm_e = Field(card, show="*", placeholder_text="Confirm new password", width=330)
-        cfm_e.pack(pady=6)
+        ctk.CTkLabel(form, text="New Password (min 6 chars)", font=BOLD, text_color=C["white"]).pack(anchor="w")
+        new_e = Field(form, show="*", placeholder_text="Enter new password", width=360)
+        new_e.pack(anchor="w", pady=(4, 12))
+
+        ctk.CTkLabel(form, text="Confirm New Password", font=BOLD, text_color=C["white"]).pack(anchor="w")
+        cfm_e = Field(form, show="*", placeholder_text="Re-enter new password", width=360)
+        cfm_e.pack(anchor="w", pady=(4, 20))
 
         def submit():
             if len(new_e.get()) < 6:
-                return Toast(win, "New password must be at least 6 characters", "error")
+                return Toast(self, "New password must be at least 6 characters", "error")
             if new_e.get() != cfm_e.get():
-                return Toast(win, "Passwords do not match", "error")
+                return Toast(self, "Passwords do not match", "error")
             if not self.db.change_password(self.current_user["id"], old_e.get(), new_e.get()):
-                return Toast(win, "Current password is incorrect", "error")
+                return Toast(self, "Current password is incorrect", "error")
             self.current_user["must_change_password"] = False
+            for btn in self.nav_btns.values():
+                btn.configure(state="normal")
             Toast(self, "Password updated!", "success")
-            win.destroy()
+            if self.current_user["role"] == "user":
+                self.show_student_portal()
+            else:
+                self.show_dashboard()
 
-        Btn(card, text="Update Password", width=330, command=submit).pack(pady=(16, 12))
+        btns = ctk.CTkFrame(form, fg_color="transparent")
+        btns.pack(anchor="w")
+        Btn(btns, text="Update Password", width=200, command=submit).pack(side="left", padx=(0, 10))
+        if not forced:
+            GhostBtn(
+                btns,
+                text="Cancel",
+                width=120,
+                command=self.show_student_portal if self.current_user["role"] == "user" else self.show_dashboard,
+            ).pack(side="left")
 
     # ── Dashboard (Principal & Teacher) ───────────────────────────────────────
 
@@ -1179,7 +1218,8 @@ class AttendanceProApp(ctk.CTk):
             ctk.CTkLabel(ci, text=f"Temp Password: {creds['temp_password']}", font=BOLD, text_color=C["gold"]).pack(anchor="w")
             ctk.CTkLabel(ci, text="Share once with student.", font=TINY, text_color=C["muted"]).pack(anchor="w", pady=(4, 0))
 
-        GhostBtn(si, text="Cancel & Back", width=270, command=self.show_students).pack(side="bottom")
+        done_btn = GhostBtn(si, text="Cancel & Back", width=270, command=self.show_students)
+        done_btn.pack(side="bottom")
 
         samples_target = int(self.cfg.get("samples_per_student", 8))
         session = self.bk.CameraSession(
@@ -1199,7 +1239,8 @@ class AttendanceProApp(ctk.CTk):
                 return
             img, st = session.get_latest()
             if img is not None:
-                self._cam_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(640, 480))
+                cw, ch = self._fit_cam_size(img, 640, 480)
+                self._cam_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(cw, ch))
                 cam_label.configure(image=self._cam_ctk_img, text="")
             if st.get("error"):
                 status_lbl.configure(text=st["error"], text_color=C["red"])
@@ -1215,8 +1256,15 @@ class AttendanceProApp(ctk.CTk):
                 prog.set(cnt / tgt)
                 prog_lbl.configure(text=f"{cnt} / {tgt} samples")
                 if st.get("enroll_saved"):
+                    done_btn.configure(
+                        text="✓ Done — Back to Students",
+                        fg_color="#059669",
+                        border_color="#059669",
+                        text_color="#FFFFFF",
+                    )
                     Toast(self, f"{student_name} face enrolled!", "success")
-                    self.after(900, self.show_students)
+                    if not creds:
+                        self.after(1400, self.show_students)
                     return
             self._cam_after_id = self.after(33, poll)
 
@@ -1241,12 +1289,15 @@ class AttendanceProApp(ctk.CTk):
         # Campus & stats strip
         ts = self.db.get_student_count(actor=self.current_user)
         tp = self.db.get_attendance_count_today(actor=self.current_user)
+        self._att_total_students = ts
         cv = self.campus_status.get("campus_verified", False)
         can_mark = self.campus_status.get("can_mark", True)
         c_col = C["green"] if cv else (C["red"] if not can_mark else C["gold"])
 
         kpi_row = ctk.CTkFrame(page, fg_color="transparent")
         kpi_row.pack(fill="x", padx=36, pady=(0, 14))
+        kpi_val_labels = []
+        kpi_sub_labels = []
         for i, (val, label, col) in enumerate(
             [
                 (str(ts), "Total Students", C["purple"]),
@@ -1259,8 +1310,16 @@ class AttendanceProApp(ctk.CTk):
             card.grid(row=0, column=i, padx=(0, 12) if i < 3 else 0, sticky="ew")
             card.pack_propagate(False)
             kpi_row.grid_columnconfigure(i, weight=1)
-            ctk.CTkLabel(card, text=val, font=("Segoe UI", 18, "bold"), text_color=col).pack(pady=(12, 1))
-            ctk.CTkLabel(card, text=label[:38], font=TINY, text_color=C["muted"]).pack()
+            vl = ctk.CTkLabel(card, text=val, font=("Segoe UI", 18, "bold"), text_color=col)
+            vl.pack(pady=(12, 1))
+            sl = ctk.CTkLabel(card, text=label[:38], font=TINY, text_color=C["muted"])
+            sl.pack()
+            kpi_val_labels.append(vl)
+            kpi_sub_labels.append(sl)
+        self._att_present_lbl = kpi_val_labels[1]
+        self._att_yet_lbl = kpi_val_labels[2]
+        self._att_campus_val_lbl = kpi_val_labels[3]
+        self._att_campus_sub_lbl = kpi_sub_labels[3]
 
         main_row = ctk.CTkFrame(page, fg_color="transparent")
         main_row.pack(fill="both", expand=True, padx=36, pady=(0, 28))
@@ -1336,7 +1395,17 @@ class AttendanceProApp(ctk.CTk):
         self._rendered_session_count = 0
 
     def _start_attendance_cam(self):
-        if not self.campus_status.get("can_mark", True):
+        self._refresh_campus_status()
+        cv = self.campus_status.get("campus_verified", False)
+        can_mark = self.campus_status.get("can_mark", True)
+        c_col = C["green"] if cv else (C["red"] if not can_mark else C["gold"])
+        if hasattr(self, "_att_campus_val_lbl"):
+            self._att_campus_val_lbl.configure(
+                text="Verified" if cv else ("Blocked" if not can_mark else "Warning"),
+                text_color=c_col,
+            )
+            self._att_campus_sub_lbl.configure(text=self.campus_status.get("reason", "")[:38])
+        if not can_mark:
             return Toast(self, f"Blocked: {self.campus_status.get('reason')}", "error")
         gallery = self.db.load_all_face_embeddings(actor=self.current_user)
         if not gallery:
@@ -1360,7 +1429,8 @@ class AttendanceProApp(ctk.CTk):
                 return
             img, st = session.get_latest()
             if img is not None:
-                self._cam_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(640, 480))
+                cw, ch = self._fit_cam_size(img, 640, 480)
+                self._cam_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(cw, ch))
                 self.att_cam_label.configure(image=self._cam_ctk_img, text="")
             if st.get("error"):
                 self.att_status_lbl.configure(text=st["error"], text_color=C["red"])
@@ -1381,6 +1451,9 @@ class AttendanceProApp(ctk.CTk):
                 marked_list = st.get("marked_today_list", [])
                 if len(marked_list) != self._rendered_session_count:
                     self._rendered_session_count = len(marked_list)
+                    tp_now = self.db.get_attendance_count_today(actor=self.current_user)
+                    self._att_present_lbl.configure(text=str(tp_now))
+                    self._att_yet_lbl.configure(text=str(max(0, self._att_total_students - tp_now)))
                     for w in self.att_feed_scroll.winfo_children():
                         w.destroy()
                     for item in marked_list:
@@ -1638,15 +1711,56 @@ class AttendanceProApp(ctk.CTk):
         page = self._page()
 
         hdr = self._header(page, "Users & Roles", "Provision Teachers, Principals & class assignments")
-        Btn(hdr, text="+ Add Staff Account", width=170, command=self._open_create_user_dialog).pack(side="right")
+        Btn(hdr, text="+ Add Staff Account", width=170, command=self.show_create_user).pack(side="right")
+
+        bar = ctk.CTkFrame(page, fg_color="transparent")
+        bar.pack(fill="x", padx=36, pady=(0, 14))
+        self._usr_query = Field(bar, placeholder_text="🔍  Search by full name or username")
+        self._usr_query.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self._usr_query.bind("<KeyRelease>", lambda e: self._render_users())
+
+        self._usr_role_var = ctk.StringVar(value="All Accounts")
+        ctk.CTkComboBox(
+            bar,
+            values=["All Accounts", "Staff Only", "Students Only"],
+            variable=self._usr_role_var,
+            width=180,
+            fg_color=C["card"],
+            border_color=C["border"],
+            button_color=C["purple"],
+            command=lambda _: self._render_users(),
+        ).pack(side="right")
 
         card = Card(page)
         card.pack(fill="both", expand=True, padx=36, pady=(0, 32))
-        scroll = ctk.CTkScrollableFrame(card, fg_color="transparent")
-        scroll.pack(fill="both", expand=True, padx=10, pady=10)
+        self._usr_scroll = ctk.CTkScrollableFrame(card, fg_color="transparent")
+        self._usr_scroll.pack(fill="both", expand=True, padx=10, pady=10)
+        self._render_users()
 
-        for u in self.db.get_all_users():
-            row = Card(scroll, height=70)
+    def _render_users(self):
+        for w in self._usr_scroll.winfo_children():
+            w.destroy()
+        role_sel = self._usr_role_var.get()
+        q = self._usr_query.get().strip().lower()
+        users = self.db.get_all_users()
+        filtered = []
+        for u in users:
+            if role_sel == "Staff Only" and u["role"] not in ("super_admin", "admin"):
+                continue
+            if role_sel == "Students Only" and u["role"] != "user":
+                continue
+            if q and q not in u["full_name"].lower() and q not in u["username"].lower():
+                continue
+            filtered.append(u)
+
+        if not filtered:
+            ctk.CTkLabel(self._usr_scroll, text="No user accounts match the filter.", text_color=C["muted"]).pack(
+                pady=40
+            )
+            return
+
+        for u in filtered:
+            row = Card(self._usr_scroll, height=70)
             row.pack(fill="x", pady=4, padx=4)
             info = ctk.CTkFrame(row, fg_color="transparent")
             info.pack(side="left", fill="both", expand=True, padx=14, pady=10)
@@ -1654,12 +1768,20 @@ class AttendanceProApp(ctk.CTk):
             role_col = C["purple"] if u["role"] == "super_admin" else (C["blue"] if u["role"] == "admin" else C["green"])
             top = ctk.CTkFrame(info, fg_color="transparent")
             top.pack(anchor="w")
-            ctk.CTkLabel(top, text=f"{u['full_name']} (@{u['username']})", font=BOLD, text_color=C["white"]).pack(side="left")
-            ctk.CTkLabel(top, text=f"  •  {ROLE_LABELS.get(u['role'], u['role'])}", font=TINY, text_color=role_col).pack(side="left")
+            ctk.CTkLabel(top, text=f"{u['full_name']} (@{u['username']})", font=BOLD, text_color=C["white"]).pack(
+                side="left"
+            )
+            ctk.CTkLabel(top, text=f"  •  {ROLE_LABELS.get(u['role'], u['role'])}", font=TINY, text_color=role_col).pack(
+                side="left"
+            )
             if not u["is_active"]:
                 ctk.CTkLabel(top, text="  •  DISABLED", font=TINY, text_color=C["red"]).pack(side="left")
 
-            extra = f"Classes: {u['assigned_classes'] or 'None'}" if u["role"] == "admin" else f"Last login: {u['last_login_at'] or 'Never'}"
+            extra = (
+                f"Classes: {u['assigned_classes'] or 'None'}"
+                if u["role"] == "admin"
+                else f"Last login: {u['last_login_at'] or 'Never'}"
+            )
             ctk.CTkLabel(info, text=extra, font=TINY, text_color=C["muted"]).pack(anchor="w")
 
             uid = u["id"]
@@ -1689,96 +1811,113 @@ class AttendanceProApp(ctk.CTk):
                     width=115,
                     height=30,
                     font=SMALL,
-                    command=lambda x=uid, fn=u["full_name"]: self._assign_classes_dialog(x, fn),
+                    command=lambda x=uid, fn=u["full_name"]: self.show_assign_classes(x, fn),
                 ).pack(side="right", padx=4)
 
-    def _open_create_user_dialog(self):
-        win = ctk.CTkToplevel(self)
-        win.title("Create Staff Account")
-        win.configure(fg_color=C["main"])
-        win.resizable(False, False)
-        win.transient(self)
-        win.grab_set()
-        self._style_window(win, 480, 620)
+    def show_create_user(self):
+        if self.current_user["role"] != "super_admin":
+            return Toast(self, "Access denied", "error")
+        self._clear()
+        self._nav("Users")
+        page = self._page(scrollable=True)
 
-        card = Card(win)
-        card.pack(fill="both", expand=True, padx=18, pady=18)
+        hdr = self._header(page, "Create Staff Account", "Provision Teacher or Principal login and class access")
+        GhostBtn(hdr, text="← Back to Users", width=150, command=self.show_users).pack(side="right")
 
-        ctk.CTkLabel(card, text="Create Teacher / Principal", font=HEAD, text_color=C["white"]).pack(pady=(20, 4))
-        ctk.CTkLabel(card, text="Provision staff login and class access", font=TINY, text_color=C["muted"]).pack(
-            pady=(0, 14)
-        )
+        card = Card(page)
+        card.pack(padx=80, pady=(0, 32), fill="x")
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=40, pady=28)
 
-        fn_e = Field(card, placeholder_text="Full Name", width=390)
-        fn_e.pack(pady=5)
-        un_e = Field(card, placeholder_text="Username", width=390)
-        un_e.pack(pady=5)
-        pw_e = Field(card, show="*", placeholder_text="Initial Password (min 6 chars)", width=390)
-        pw_e.pack(pady=5)
+        ctk.CTkLabel(inner, text="Full Name", font=BOLD, text_color=C["white"]).pack(anchor="w")
+        fn_e = Field(inner, placeholder_text="e.g. Prof. Meera Nair", width=460)
+        fn_e.pack(anchor="w", pady=(4, 12))
 
-        role_var = ctk.StringVar(value="admin")
+        ctk.CTkLabel(inner, text="Username", font=BOLD, text_color=C["white"]).pack(anchor="w")
+        un_e = Field(inner, placeholder_text="e.g. meera.nair", width=460)
+        un_e.pack(anchor="w", pady=(4, 12))
+
+        ctk.CTkLabel(inner, text="Initial Password (min 6 chars)", font=BOLD, text_color=C["white"]).pack(anchor="w")
+        pw_e = Field(inner, show="*", placeholder_text="Create temporary password", width=460)
+        pw_e.pack(anchor="w", pady=(4, 12))
+
+        ctk.CTkLabel(inner, text="Role", font=BOLD, text_color=C["white"]).pack(anchor="w")
+        role_map = {"Teacher (Admin)": "admin", "Principal (Super Admin)": "super_admin"}
+        role_var = ctk.StringVar(value="Teacher (Admin)")
+        cls_section = ctk.CTkFrame(inner, fg_color="transparent")
+
+        def on_role_change(choice):
+            if role_map.get(choice) == "admin":
+                cls_section.pack(fill="x", pady=(6, 14), before=btn_row)
+            else:
+                cls_section.pack_forget()
+
         ctk.CTkComboBox(
-            card,
-            values=["admin", "super_admin"],
+            inner,
+            values=list(role_map.keys()),
             variable=role_var,
-            width=390,
+            width=460,
             fg_color=C["main"],
             border_color=C["border"],
             button_color=C["purple"],
-        ).pack(pady=8)
+            command=on_role_change,
+        ).pack(anchor="w", pady=(4, 12))
 
-        ctk.CTkLabel(card, text="Assign Classes (for Teachers):", font=SMALL, text_color=C["muted"]).pack(
-            anchor="w", padx=28, pady=(6, 4)
+        cls_section.pack(fill="x", pady=(6, 14))
+        ctk.CTkLabel(cls_section, text="Assign Classes (Teacher scope)", font=BOLD, text_color=C["white"]).pack(
+            anchor="w", pady=(0, 6)
         )
-        cls_box = ctk.CTkScrollableFrame(card, width=370, height=150, fg_color=C["main"])
-        cls_box.pack(pady=4)
+        cls_box = ctk.CTkScrollableFrame(cls_section, width=440, height=160, fg_color=C["main"])
+        cls_box.pack(anchor="w")
         cls_vars = {}
         for cid, cname in self.db.get_all_classes():
             v = ctk.BooleanVar(value=False)
-            ctk.CTkCheckBox(cls_box, text=cname, variable=v, fg_color=C["purple"]).pack(anchor="w", padx=8, pady=3)
+            ctk.CTkCheckBox(cls_box, text=cname, variable=v, fg_color=C["purple"]).pack(anchor="w", padx=10, pady=4)
             cls_vars[cid] = v
 
         def submit():
             if len(pw_e.get()) < 6:
-                return Toast(win, "Password must be at least 6 characters", "error")
+                return Toast(self, "Password must be at least 6 characters", "error")
+            db_role = role_map.get(role_var.get(), "admin")
             selected = [cid for cid, v in cls_vars.items() if v.get()]
             try:
                 self.db.create_user(
                     un_e.get().strip(),
                     pw_e.get(),
-                    role_var.get(),
+                    db_role,
                     fn_e.get().strip(),
                     must_change_password=True,
-                    class_ids=selected if role_var.get() == "admin" else None,
+                    class_ids=selected if db_role == "admin" else None,
                     actor=self.current_user,
                 )
-                Toast(self, "User created!", "success")
-                win.destroy()
+                Toast(self, "Staff account created!", "success")
                 self.show_users()
             except Exception as ex:
-                Toast(win, str(ex), "error")
+                Toast(self, str(ex), "error")
 
-        btn_row = ctk.CTkFrame(card, fg_color="transparent")
-        btn_row.pack(side="bottom", fill="x", padx=28, pady=18)
-        Btn(btn_row, text="Create Account", width=240, command=submit).pack(side="left")
-        GhostBtn(btn_row, text="Cancel", width=130, command=win.destroy).pack(side="right")
+        btn_row = ctk.CTkFrame(inner, fg_color="transparent")
+        btn_row.pack(anchor="w", pady=(10, 0))
+        Btn(btn_row, text="Create Account", width=220, command=submit).pack(side="left", padx=(0, 12))
+        GhostBtn(btn_row, text="Cancel", width=130, command=self.show_users).pack(side="left")
 
-    def _assign_classes_dialog(self, user_id: int, full_name: str):
-        win = ctk.CTkToplevel(self)
-        win.title(f"Assign Classes — {full_name}")
-        win.configure(fg_color=C["main"])
-        win.resizable(False, False)
-        win.transient(self)
-        win.grab_set()
-        self._style_window(win, 400, 420)
+    def show_assign_classes(self, user_id: int, full_name: str):
+        if self.current_user["role"] != "super_admin":
+            return Toast(self, "Access denied", "error")
+        self._clear()
+        self._nav("Users")
+        page = self._page(scrollable=True)
 
-        card = Card(win)
-        card.pack(fill="both", expand=True, padx=16, pady=16)
+        hdr = self._header(page, f"Assign Classes — {full_name}", "Select classes this teacher can manage and mark")
+        GhostBtn(hdr, text="← Back to Users", width=150, command=self.show_users).pack(side="right")
 
-        ctk.CTkLabel(card, text=f"Classes for {full_name}", font=HEAD, text_color=C["white"]).pack(pady=(16, 10))
+        card = Card(page)
+        card.pack(padx=80, pady=(0, 32), fill="x")
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=40, pady=28)
+
         current = set(self.db.get_teacher_class_ids(user_id))
-        box = ctk.CTkScrollableFrame(card, width=320, height=230, fg_color=C["main"])
-        box.pack(pady=6)
+        box = ctk.CTkScrollableFrame(inner, width=440, height=240, fg_color=C["main"])
+        box.pack(anchor="w", pady=(0, 18))
         vars_map = {}
         for cid, cname in self.db.get_all_classes():
             v = ctk.BooleanVar(value=cid in current)
@@ -1789,10 +1928,12 @@ class AttendanceProApp(ctk.CTk):
             chosen = [cid for cid, v in vars_map.items() if v.get()]
             self.db.assign_teacher_classes(user_id, chosen, actor=self.current_user)
             Toast(self, "Classes updated!", "success")
-            win.destroy()
             self.show_users()
 
-        Btn(card, text="Save Assignments", width=320, command=save).pack(pady=14)
+        btns = ctk.CTkFrame(inner, fg_color="transparent")
+        btns.pack(anchor="w")
+        Btn(btns, text="Save Assignments", width=220, command=save).pack(side="left", padx=(0, 12))
+        GhostBtn(btns, text="Cancel", width=130, command=self.show_users).pack(side="left")
 
     def _reset_staff_pw(self, user_id: int, username: str):
         temp_pw = self.db.generate_temp_password(8)
@@ -2044,6 +2185,19 @@ class AttendanceProApp(ctk.CTk):
                 idle_t = float(idle_e.get().strip())
                 min_p = float(min_pct_e.get().strip())
 
+                if not (0 <= cam_idx <= 16):
+                    return Toast(self, "Camera index must be between 0 and 16", "error")
+                if not (0.10 <= rec_t <= 0.95):
+                    return Toast(self, "Match threshold must be between 0.10 and 0.95", "error")
+                if not (0.10 <= live_t <= 0.99):
+                    return Toast(self, "Liveness threshold must be between 0.10 and 0.99", "error")
+                if not (0.30 <= dwell_t <= 10.0):
+                    return Toast(self, "Verification dwell must be between 0.3 and 10.0 seconds", "error")
+                if not (0 <= idle_t <= 3600):
+                    return Toast(self, "Camera idle timeout must be between 0 and 3600 seconds", "error")
+                if not (1 <= min_p <= 100):
+                    return Toast(self, "Min attendance % must be between 1 and 100", "error")
+
                 self.cfg["camera_index"] = cam_idx
                 self.cfg["verification_dwell_sec"] = dwell_t
                 self.cfg["camera_idle_timeout_sec"] = idle_t
@@ -2065,6 +2219,7 @@ class AttendanceProApp(ctk.CTk):
                     },
                     actor=self.current_user,
                 )
+                self._refresh_campus_status()
                 Toast(self, "Settings saved!", "success")
                 self.show_settings()
             except ValueError:

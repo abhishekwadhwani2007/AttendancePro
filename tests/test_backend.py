@@ -145,6 +145,47 @@ class TestBackendAIAndCampus(unittest.TestCase):
         pct = backend.calculate_attendance_percentage(sid, db_logic, days=30)
         self.assertEqual(pct, 100.0)
 
+    def test_validate_face_quality_guards_half_faces_and_blur(self):
+        # Sharp textured 640x480 frame
+        rng = np.random.default_rng(42)
+        sharp = rng.integers(0, 255, size=(480, 640, 3), dtype=np.uint8)
+        good_det = {
+            "bbox": np.array([200.0, 120.0, 380.0, 340.0], dtype=np.float32),
+            "raw_bbox": np.array([200.0, 120.0, 380.0, 340.0], dtype=np.float32),
+            "kps": np.array([[250, 190], [330, 190], [290, 235], [260, 285], [320, 285]], dtype=np.float32),
+        }
+        ok, msg = backend.validate_face_quality(sharp, good_det, {"yaw_ratio": 0.05}, mode="enroll")
+        self.assertTrue(ok, msg)
+
+        # Clipped half-face extending past left edge
+        half_det = {
+            "bbox": np.array([0.0, 120.0, 140.0, 340.0], dtype=np.float32),
+            "raw_bbox": np.array([-45.0, 120.0, 140.0, 340.0], dtype=np.float32),
+            "kps": np.array([[5, 190], [85, 190], [45, 235], [15, 285], [75, 285]], dtype=np.float32),
+        }
+        ok_half, _ = backend.validate_face_quality(sharp, half_det, {"yaw_ratio": 0.05}, mode="enroll")
+        self.assertFalse(ok_half)
+        ok_half_att, _ = backend.validate_face_quality(sharp, half_det, {"yaw_ratio": 0.05}, mode="attendance")
+        self.assertFalse(ok_half_att)
+
+        # Extreme sideways yaw
+        ok_yaw, _ = backend.validate_face_quality(sharp, good_det, {"yaw_ratio": 0.68}, mode="enroll")
+        self.assertFalse(ok_yaw)
+
+        # Tiny distant face
+        tiny_det = {
+            "bbox": np.array([280.0, 200.0, 330.0, 260.0], dtype=np.float32),
+            "raw_bbox": np.array([280.0, 200.0, 330.0, 260.0], dtype=np.float32),
+            "kps": np.array([[295, 220], [315, 220], [305, 235], [297, 248], [313, 248]], dtype=np.float32),
+        }
+        ok_tiny, _ = backend.validate_face_quality(sharp, tiny_det, {"yaw_ratio": 0.0}, mode="attendance")
+        self.assertFalse(ok_tiny)
+
+        # Blurry flat frame rejected in enroll mode
+        flat = np.full((480, 640, 3), 128, dtype=np.uint8)
+        ok_blur, _ = backend.validate_face_quality(flat, good_det, {"yaw_ratio": 0.0}, mode="enroll")
+        self.assertFalse(ok_blur)
+
 
 if __name__ == "__main__":
     unittest.main()
