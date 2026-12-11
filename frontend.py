@@ -1,6 +1,7 @@
 """Desktop interface for AttendancePro v3.0 (RBAC, Embedded Camera, Liveness & Campus Guard)."""
 
 import csv
+import ctypes
 import datetime
 import os
 import re
@@ -10,6 +11,7 @@ import customtkinter as ctk
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import numpy as np
+from PIL import Image, ImageTk
 from scipy.interpolate import make_interp_spline
 
 ctk.set_appearance_mode("dark")
@@ -63,8 +65,10 @@ class Btn(ctk.CTkButton):
         kw.setdefault("height", 38)
         kw.setdefault("fg_color", C["purple"])
         kw.setdefault("hover_color", C["purple2"])
+        kw.setdefault("text_color", "#FFFFFF")
+        kw.setdefault("text_color_disabled", "#CBD5E1")
         kw.setdefault("font", ("Segoe UI", 13, "bold"))
-        super().__init__(parent, corner_radius=8, text_color="#fff", **kw)
+        super().__init__(parent, corner_radius=8, **kw)
 
 
 class GhostBtn(ctk.CTkButton):
@@ -72,6 +76,7 @@ class GhostBtn(ctk.CTkButton):
         kw.setdefault("height", 38)
         kw.setdefault("border_color", C["border2"])
         kw.setdefault("text_color", C["white"])
+        kw.setdefault("text_color_disabled", C["muted"])
         kw.setdefault("font", ("Segoe UI", 13, "bold"))
         super().__init__(
             parent,
@@ -166,7 +171,9 @@ class AttendanceProApp(ctk.CTk):
         self.geometry("1280x820")
         self.minsize(1024, 680)
         self.configure(fg_color=C["sidebar"])
-        self._set_window_icon()
+        self._icon_path = self._find_icon_path()
+        self._icon_photo = None
+        self._style_window(self)
         self.protocol("WM_DELETE_WINDOW", self._quit)
 
         self.root_wrap = ctk.CTkFrame(self, fg_color="transparent")
@@ -178,16 +185,71 @@ class AttendanceProApp(ctk.CTk):
         else:
             self.show_login()
 
-    def _set_window_icon(self):
+    def _find_icon_path(self) -> str | None:
+        if os.name == "nt":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                    "abhishekwadhwani.attendancepro.3_0"
+                )
+            except Exception:
+                pass
+        for base in (
+            getattr(self.bk, "BUNDLE_DIR", ""),
+            getattr(self.bk, "BASE_DIR", ""),
+            os.path.dirname(os.path.abspath(__file__)),
+        ):
+            if base:
+                candidate = os.path.join(base, "Logo.ico")
+                if os.path.exists(candidate):
+                    return candidate
+        return None
+
+    def _apply_dark_titlebar_and_icon(self, win) -> None:
         try:
-            bundle_dir = getattr(self.bk, "BUNDLE_DIR", getattr(self.bk, "BASE_DIR", "."))
-            icon_path = os.path.join(bundle_dir, "Logo.ico")
-            if not os.path.exists(icon_path):
-                icon_path = os.path.join(getattr(self.bk, "BASE_DIR", "."), "Logo.ico")
-            if os.path.exists(icon_path):
-                self.iconbitmap(icon_path)
+            if not win.winfo_exists():
+                return
+            if self._icon_path:
+                try:
+                    win.iconbitmap(self._icon_path)
+                except Exception:
+                    pass
+                try:
+                    if self._icon_photo is None:
+                        with Image.open(self._icon_path) as ico_img:
+                            self._icon_photo = ImageTk.PhotoImage(ico_img.copy())
+                    win.iconphoto(True, self._icon_photo)
+                except Exception:
+                    pass
+            if os.name == "nt":
+                win.update_idletasks()
+                hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+                for attr, val in ((20, 1), (19, 1), (35, 0x000B0A0A), (34, 0x002A2727)):
+                    try:
+                        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                            hwnd, attr, ctypes.byref(ctypes.c_int(val)), ctypes.sizeof(ctypes.c_int)
+                        )
+                    except Exception:
+                        pass
         except Exception:
             pass
+
+    def _style_window(self, win, width: int | None = None, height: int | None = None) -> None:
+        if width and height:
+            try:
+                self.update_idletasks()
+                px = self.winfo_rootx()
+                py = self.winfo_rooty()
+                pw = self.winfo_width() or 1280
+                ph = self.winfo_height() or 820
+                x = max(20, px + (pw - width) // 2)
+                y = max(20, py + (ph - height) // 2)
+                win.geometry(f"{width}x{height}+{x}+{y}")
+            except Exception:
+                win.geometry(f"{width}x{height}")
+        self._apply_dark_titlebar_and_icon(win)
+        # CustomTkinter schedules its own icon reset ~200ms after init; re-apply after it.
+        win.after(60, lambda: self._apply_dark_titlebar_and_icon(win))
+        win.after(260, lambda: self._apply_dark_titlebar_and_icon(win))
 
     def _refresh_campus_status(self):
         try:
@@ -544,25 +606,28 @@ class AttendanceProApp(ctk.CTk):
     def _prompt_change_password(self, forced: bool = False):
         win = ctk.CTkToplevel(self)
         win.title("Change Password")
-        win.geometry("400x310")
         win.configure(fg_color=C["main"])
+        win.resizable(False, False)
         win.transient(self)
         win.grab_set()
+        self._style_window(win, 420, 340)
         if forced:
             win.protocol("WM_DELETE_WINDOW", lambda: Toast(self, "Please change your temporary password", "warning"))
 
+        card = Card(win)
+        card.pack(fill="both", expand=True, padx=18, pady=18)
         ctk.CTkLabel(
-            win,
+            card,
             text="Change Temporary Password" if forced else "Change Password",
             font=HEAD,
             text_color=C["white"],
-        ).pack(pady=(22, 14))
+        ).pack(pady=(20, 14))
 
-        old_e = Field(win, show="*", placeholder_text="Current password", width=310)
+        old_e = Field(card, show="*", placeholder_text="Current password", width=330)
         old_e.pack(pady=6)
-        new_e = Field(win, show="*", placeholder_text="New password (min 6 chars)", width=310)
+        new_e = Field(card, show="*", placeholder_text="New password (min 6 chars)", width=330)
         new_e.pack(pady=6)
-        cfm_e = Field(win, show="*", placeholder_text="Confirm new password", width=310)
+        cfm_e = Field(card, show="*", placeholder_text="Confirm new password", width=330)
         cfm_e.pack(pady=6)
 
         def submit():
@@ -576,7 +641,7 @@ class AttendanceProApp(ctk.CTk):
             Toast(self, "Password updated!", "success")
             win.destroy()
 
-        Btn(win, text="Update Password", width=310, command=submit).pack(pady=(16, 8))
+        Btn(card, text="Update Password", width=330, command=submit).pack(pady=(16, 12))
 
     # ── Dashboard (Principal & Teacher) ───────────────────────────────────────
 
@@ -1232,9 +1297,11 @@ class AttendanceProApp(ctk.CTk):
         self.att_mark_btn = Btn(
             ctrl,
             text="✓ Mark Present",
-            width=145,
-            fg_color=C["green"],
-            hover_color="#059669",
+            width=155,
+            fg_color="#1E293B",
+            hover_color="#047857",
+            text_color="#FFFFFF",
+            text_color_disabled="#94A3B8",
             state="disabled",
             command=self._manual_mark_click,
         )
@@ -1286,7 +1353,7 @@ class AttendanceProApp(ctk.CTk):
         session.start()
         self.att_start_btn.configure(state="disabled")
         self.att_stop_btn.configure(state="normal")
-        self.att_mark_btn.configure(state="normal")
+        self.att_mark_btn.configure(state="normal", fg_color="#059669", text_color="#FFFFFF")
 
         def poll():
             if self.active_camera is not session:
@@ -1339,7 +1406,7 @@ class AttendanceProApp(ctk.CTk):
         self.att_dwell_bar.set(0)
         self.att_start_btn.configure(state="normal")
         self.att_stop_btn.configure(state="disabled")
-        self.att_mark_btn.configure(state="disabled")
+        self.att_mark_btn.configure(state="disabled", fg_color="#1E293B")
         self.att_resume_btn.configure(state="disabled")
 
     def _resume_attendance_cam(self):
@@ -1628,32 +1695,42 @@ class AttendanceProApp(ctk.CTk):
     def _open_create_user_dialog(self):
         win = ctk.CTkToplevel(self)
         win.title("Create Staff Account")
-        win.geometry("460x540")
         win.configure(fg_color=C["main"])
+        win.resizable(False, False)
         win.transient(self)
         win.grab_set()
+        self._style_window(win, 480, 620)
 
-        ctk.CTkLabel(win, text="Create Teacher / Principal", font=HEAD, text_color=C["white"]).pack(pady=(20, 12))
-        fn_e = Field(win, placeholder_text="Full Name", width=360)
-        fn_e.pack(pady=6)
-        un_e = Field(win, placeholder_text="Username", width=360)
-        un_e.pack(pady=6)
-        pw_e = Field(win, show="*", placeholder_text="Initial Password (min 6 chars)", width=360)
-        pw_e.pack(pady=6)
+        card = Card(win)
+        card.pack(fill="both", expand=True, padx=18, pady=18)
+
+        ctk.CTkLabel(card, text="Create Teacher / Principal", font=HEAD, text_color=C["white"]).pack(pady=(20, 4))
+        ctk.CTkLabel(card, text="Provision staff login and class access", font=TINY, text_color=C["muted"]).pack(
+            pady=(0, 14)
+        )
+
+        fn_e = Field(card, placeholder_text="Full Name", width=390)
+        fn_e.pack(pady=5)
+        un_e = Field(card, placeholder_text="Username", width=390)
+        un_e.pack(pady=5)
+        pw_e = Field(card, show="*", placeholder_text="Initial Password (min 6 chars)", width=390)
+        pw_e.pack(pady=5)
 
         role_var = ctk.StringVar(value="admin")
         ctk.CTkComboBox(
-            win,
+            card,
             values=["admin", "super_admin"],
             variable=role_var,
-            width=360,
-            fg_color=C["card"],
+            width=390,
+            fg_color=C["main"],
             border_color=C["border"],
             button_color=C["purple"],
         ).pack(pady=8)
 
-        ctk.CTkLabel(win, text="Assign Classes (for Teachers):", font=SMALL, text_color=C["muted"]).pack(anchor="w", padx=48, pady=(6, 4))
-        cls_box = ctk.CTkScrollableFrame(win, width=340, height=150, fg_color=C["card"])
+        ctk.CTkLabel(card, text="Assign Classes (for Teachers):", font=SMALL, text_color=C["muted"]).pack(
+            anchor="w", padx=28, pady=(6, 4)
+        )
+        cls_box = ctk.CTkScrollableFrame(card, width=370, height=150, fg_color=C["main"])
         cls_box.pack(pady=4)
         cls_vars = {}
         for cid, cname in self.db.get_all_classes():
@@ -1681,19 +1758,26 @@ class AttendanceProApp(ctk.CTk):
             except Exception as ex:
                 Toast(win, str(ex), "error")
 
-        Btn(win, text="Create Account", width=360, command=submit).pack(pady=16)
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(side="bottom", fill="x", padx=28, pady=18)
+        Btn(btn_row, text="Create Account", width=240, command=submit).pack(side="left")
+        GhostBtn(btn_row, text="Cancel", width=130, command=win.destroy).pack(side="right")
 
     def _assign_classes_dialog(self, user_id: int, full_name: str):
         win = ctk.CTkToplevel(self)
         win.title(f"Assign Classes — {full_name}")
-        win.geometry("380x400")
         win.configure(fg_color=C["main"])
+        win.resizable(False, False)
         win.transient(self)
         win.grab_set()
+        self._style_window(win, 400, 420)
 
-        ctk.CTkLabel(win, text=f"Classes for {full_name}", font=HEAD, text_color=C["white"]).pack(pady=(18, 10))
+        card = Card(win)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        ctk.CTkLabel(card, text=f"Classes for {full_name}", font=HEAD, text_color=C["white"]).pack(pady=(16, 10))
         current = set(self.db.get_teacher_class_ids(user_id))
-        box = ctk.CTkScrollableFrame(win, width=320, height=240, fg_color=C["card"])
+        box = ctk.CTkScrollableFrame(card, width=320, height=230, fg_color=C["main"])
         box.pack(pady=6)
         vars_map = {}
         for cid, cname in self.db.get_all_classes():
@@ -1708,7 +1792,7 @@ class AttendanceProApp(ctk.CTk):
             win.destroy()
             self.show_users()
 
-        Btn(win, text="Save Assignments", width=320, command=save).pack(pady=14)
+        Btn(card, text="Save Assignments", width=320, command=save).pack(pady=14)
 
     def _reset_staff_pw(self, user_id: int, username: str):
         temp_pw = self.db.generate_temp_password(8)

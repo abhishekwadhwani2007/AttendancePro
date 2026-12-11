@@ -463,7 +463,7 @@ class FaceEngine:
         return emb, aligned
 
     def check_passive_liveness(self, frame_bgr: np.ndarray, bbox: np.ndarray) -> float:
-        """Run MiniFASNet-V2 (2.7x crop, 80x80 BGR [0, 1]) -> P(live) in [0, 1]."""
+        """Run MiniFASNet-V2 (2.7x shifted crop, 80x80 BGR [0, 255]) -> P(live) at index 1."""
         self.ensure_loaded()
         src_h, src_w = frame_bgr.shape[:2]
         x1, y1, x2, y2 = [float(v) for v in bbox]
@@ -475,21 +475,37 @@ class FaceEngine:
         cx = x1 + box_w / 2.0
         cy = y1 + box_h / 2.0
 
-        left = int(max(0, round(cx - new_w / 2.0)))
-        top = int(max(0, round(cy - new_h / 2.0)))
-        right = int(min(src_w - 1, round(cx + new_w / 2.0)))
-        bottom = int(min(src_h - 1, round(cy + new_h / 2.0)))
+        left = cx - new_w / 2.0
+        top = cy - new_h / 2.0
+        right = cx + new_w / 2.0
+        bottom = cy + new_h / 2.0
 
-        crop = frame_bgr[top : bottom + 1, left : right + 1]
+        # Match upstream Silent-Face-Anti-Spoofing CropImage._get_new_box edge shifting
+        if left < 0:
+            right -= left
+            left = 0.0
+        if top < 0:
+            bottom -= top
+            top = 0.0
+        if right > src_w - 1:
+            left -= right - src_w + 1
+            right = float(src_w - 1)
+        if bottom > src_h - 1:
+            top -= bottom - src_h + 1
+            bottom = float(src_h - 1)
+
+        left_i, top_i = max(0, int(left)), max(0, int(top))
+        right_i, bottom_i = min(src_w - 1, int(right)), min(src_h - 1, int(bottom))
+        crop = frame_bgr[top_i : bottom_i + 1, left_i : right_i + 1]
         if crop.size == 0:
             return 0.0
-        resized = cv2.resize(crop, (80, 80)).astype(np.float32) / 255.0
-        nchw = np.transpose(resized, (2, 0, 1))[None, ...]  # BGR, [0, 1]
+        resized = cv2.resize(crop, (80, 80)).astype(np.float32)  # raw [0, 255] BGR
+        nchw = np.transpose(resized, (2, 0, 1))[None, ...]
         in_name = self.spoof_session.get_inputs()[0].name
         logits = self.spoof_session.run(None, {in_name: nchw})[0][0]
         exp_l = np.exp(logits - np.max(logits))
         probs = exp_l / np.sum(exp_l)
-        return float(probs[0])  # [live, print-attack, replay-attack]
+        return float(probs[1])  # Upstream class 1 = Live/Real face
 
     def extract_landmarks_106(self, frame_bgr: np.ndarray, bbox: np.ndarray) -> dict:
         """Run 2d106det.onnx and return landmarks, EAR, and head yaw symmetry ratio."""

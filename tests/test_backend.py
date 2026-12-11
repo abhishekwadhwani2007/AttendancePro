@@ -38,6 +38,30 @@ class TestBackendAIAndCampus(unittest.TestCase):
         self.assertGreaterEqual(score, 0.0)
         self.assertLessEqual(score, 1.0)
 
+        # Verify MiniFASNet uses raw [0..255] BGR and returns softmax index 1 (Real class).
+        captured_tensor = {}
+
+        class _MockInput:
+            name = "input"
+
+        class _MockSpoofSession:
+            def get_inputs(self):
+                return [_MockInput()]
+
+            def run(self, _out, feed):
+                captured_tensor["x"] = feed["input"]
+                return [np.array([[0.0, 10.0, 0.0]], dtype=np.float32)]
+
+        bright_frame = np.full((240, 320, 3), 200, dtype=np.uint8)
+        orig_session = engine.spoof_session
+        try:
+            engine.spoof_session = _MockSpoofSession()
+            live_p = engine.check_passive_liveness(bright_frame, bbox)
+            self.assertGreater(float(captured_tensor["x"].max()), 100.0)
+            self.assertGreater(live_p, 0.99)
+        finally:
+            engine.spoof_session = orig_session
+
         lmk = engine.extract_landmarks_106(blank, bbox)
         self.assertEqual(lmk["landmarks"].shape, (106, 2))
         emb, aligned = engine.extract_embedding(blank, kps)
