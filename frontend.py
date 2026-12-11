@@ -3,6 +3,7 @@
 import csv
 import ctypes
 import datetime
+import gc
 import os
 import re
 import tkinter as tk
@@ -118,14 +119,10 @@ class Card(ctk.CTkFrame):
 class Toast:
     COLORS = {"success": "#10B981", "error": "#EF4444", "warning": "#FBBF24", "info": "#8B5CF6"}
     _current = None
+    _after_id = None
 
     def __init__(self, root, msg, kind="info", ms=3200):
-        if Toast._current is not None:
-            try:
-                Toast._current.destroy()
-            except Exception:
-                pass
-            Toast._current = None
+        Toast.dismiss_current(root)
 
         bg = self.COLORS.get(kind, C["purple"])
         txt_col = "#111113" if kind == "warning" else "#fff"
@@ -133,7 +130,22 @@ class Toast:
         ctk.CTkLabel(frame, text=msg, font=("Segoe UI", 13, "bold"), text_color=txt_col).pack(padx=24, pady=12)
         frame.place(relx=0.5, rely=0.04, anchor="n")
         Toast._current = frame
-        root.after(ms, lambda: self._dismiss(frame))
+        Toast._after_id = root.after(ms, lambda: self._dismiss(frame))
+
+    @classmethod
+    def dismiss_current(cls, root=None):
+        if cls._after_id is not None and root is not None:
+            try:
+                root.after_cancel(cls._after_id)
+            except Exception:
+                pass
+            cls._after_id = None
+        if cls._current is not None:
+            try:
+                cls._current.destroy()
+            except Exception:
+                pass
+            cls._current = None
 
     @staticmethod
     def _dismiss(frame):
@@ -141,6 +153,7 @@ class Toast:
             frame.destroy()
             if Toast._current is frame:
                 Toast._current = None
+                Toast._after_id = None
         except Exception:
             pass
 
@@ -308,14 +321,43 @@ class AttendanceProApp(ctk.CTk):
         self._cam_ctk_img = None
 
     def _quit(self):
+        if getattr(self, "_quitting", False):
+            return
+        self._quitting = True
         self._stop_camera()
+        try:
+            Toast.dismiss_current(self)
+        except Exception:
+            pass
         try:
             self.bk.shutdown_tts()
         except Exception:
             pass
+        try:
+            for aid in self.tk.splitlist(self.tk.call("after", "info")):
+                try:
+                    self.after_cancel(aid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            for w in list(self.root_wrap.winfo_children()):
+                w.destroy()
+        except Exception:
+            pass
+        self._cam_ctk_img = None
+        self._icon_photo = None
         plt.close("all")
-        self.destroy()
-        self.quit()
+        gc.collect()
+        try:
+            self.quit()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
     def _clear_root(self):
         self._stop_camera()
@@ -1234,12 +1276,21 @@ class AttendanceProApp(ctk.CTk):
         self.active_camera = session
         session.start()
 
+        last_seq = -1
+
         def poll():
+            nonlocal last_seq
             if self.active_camera is not session:
                 return
             img, st = session.get_latest()
-            if img is not None:
-                cw, ch = self._fit_cam_size(img, 640, 480)
+            seq = st.get("frame_seq", 0)
+            if img is not None and seq != last_seq:
+                last_seq = seq
+                lw = cam_label.winfo_width()
+                lh = cam_label.winfo_height()
+                max_w = max(320, min(640, lw - 16)) if lw > 60 else 580
+                max_h = max(240, min(480, lh - 16)) if lh > 60 else 420
+                cw, ch = self._fit_cam_size(img, max_w, max_h)
                 self._cam_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(cw, ch))
                 cam_label.configure(image=self._cam_ctk_img, text="")
             if st.get("error"):
@@ -1324,9 +1375,49 @@ class AttendanceProApp(ctk.CTk):
         main_row = ctk.CTkFrame(page, fg_color="transparent")
         main_row.pack(fill="both", expand=True, padx=36, pady=(0, 28))
 
-        # Left: Embedded Camera + Controls
+        # Left: Embedded Camera + Controls (pack bottom controls FIRST so video never pushes buttons off-screen)
         left_card = Card(main_row)
         left_card.pack(side="left", fill="both", expand=True, padx=(0, 14))
+
+        ctrl = ctk.CTkFrame(left_card, fg_color="transparent")
+        ctrl.pack(side="bottom", fill="x", padx=18, pady=(0, 14))
+        self.att_start_btn = Btn(ctrl, text="▶ Start Camera", width=165, command=self._start_attendance_cam)
+        self.att_start_btn.pack(side="left", padx=(0, 8))
+        self.att_stop_btn = Btn(
+            ctrl,
+            text="⏹ Stop Camera",
+            width=155,
+            fg_color="#DC2626",
+            hover_color="#B91C1C",
+            text_color="#FFFFFF",
+            command=self._stop_attendance_cam,
+        )
+        self.att_mark_btn = Btn(
+            ctrl,
+            text="✓ Mark Present",
+            width=155,
+            fg_color="#059669",
+            hover_color="#047857",
+            text_color="#FFFFFF",
+            command=self._manual_mark_click,
+        )
+        self.att_resume_btn = GhostBtn(
+            ctrl,
+            text="↻ Resume Idle",
+            width=125,
+            command=self._resume_attendance_cam,
+        )
+
+        self.att_dwell_bar = ctk.CTkProgressBar(left_card, progress_color=C["purple"])
+        self.att_dwell_bar.set(0)
+        self.att_dwell_bar.pack(side="bottom", fill="x", padx=18, pady=(0, 10))
+
+        dwell_row = ctk.CTkFrame(left_card, fg_color="transparent")
+        dwell_row.pack(side="bottom", fill="x", padx=18, pady=(0, 8))
+        self.att_status_lbl = ctk.CTkLabel(dwell_row, text="Idle", font=BOLD, text_color=C["muted"])
+        self.att_status_lbl.pack(side="left")
+        self.att_live_lbl = ctk.CTkLabel(dwell_row, text="Liveness: --", font=SMALL, text_color=C["muted"])
+        self.att_live_lbl.pack(side="right")
 
         self.att_cam_label = ctk.CTkLabel(
             left_card,
@@ -1335,44 +1426,6 @@ class AttendanceProApp(ctk.CTk):
             text_color=C["muted"],
         )
         self.att_cam_label.pack(fill="both", expand=True, padx=14, pady=(14, 6))
-
-        dwell_row = ctk.CTkFrame(left_card, fg_color="transparent")
-        dwell_row.pack(fill="x", padx=18, pady=(0, 8))
-        self.att_status_lbl = ctk.CTkLabel(dwell_row, text="Idle", font=BOLD, text_color=C["muted"])
-        self.att_status_lbl.pack(side="left")
-        self.att_live_lbl = ctk.CTkLabel(dwell_row, text="Liveness: --", font=SMALL, text_color=C["muted"])
-        self.att_live_lbl.pack(side="right")
-
-        self.att_dwell_bar = ctk.CTkProgressBar(left_card, progress_color=C["purple"])
-        self.att_dwell_bar.set(0)
-        self.att_dwell_bar.pack(fill="x", padx=18, pady=(0, 10))
-
-        ctrl = ctk.CTkFrame(left_card, fg_color="transparent")
-        ctrl.pack(fill="x", padx=18, pady=(0, 14))
-        self.att_start_btn = Btn(ctrl, text="▶ Start Camera", width=150, command=self._start_attendance_cam)
-        self.att_start_btn.pack(side="left", padx=(0, 8))
-        self.att_stop_btn = GhostBtn(ctrl, text="⏹ Stop", width=95, state="disabled", command=self._stop_attendance_cam)
-        self.att_stop_btn.pack(side="left", padx=(0, 8))
-        self.att_mark_btn = Btn(
-            ctrl,
-            text="✓ Mark Present",
-            width=155,
-            fg_color="#1E293B",
-            hover_color="#047857",
-            text_color="#FFFFFF",
-            text_color_disabled="#94A3B8",
-            state="disabled",
-            command=self._manual_mark_click,
-        )
-        self.att_mark_btn.pack(side="left", padx=(0, 8))
-        self.att_resume_btn = GhostBtn(
-            ctrl,
-            text="↻ Resume Idle",
-            width=120,
-            state="disabled",
-            command=self._resume_attendance_cam,
-        )
-        self.att_resume_btn.pack(side="right")
 
         # Right: Session feed
         right_card = Card(main_row, width=300)
@@ -1420,16 +1473,26 @@ class AttendanceProApp(ctk.CTk):
         )
         self.active_camera = session
         session.start()
-        self.att_start_btn.configure(state="disabled")
-        self.att_stop_btn.configure(state="normal")
-        self.att_mark_btn.configure(state="normal", fg_color="#059669", text_color="#FFFFFF")
+        self.att_start_btn.pack_forget()
+        self.att_stop_btn.pack(side="left", padx=(0, 8))
+        self.att_mark_btn.pack(side="left", padx=(0, 8))
+        self.att_resume_btn.pack_forget()
+
+        last_seq = -1
 
         def poll():
+            nonlocal last_seq
             if self.active_camera is not session:
                 return
             img, st = session.get_latest()
-            if img is not None:
-                cw, ch = self._fit_cam_size(img, 640, 480)
+            seq = st.get("frame_seq", 0)
+            if img is not None and seq != last_seq:
+                last_seq = seq
+                lw = self.att_cam_label.winfo_width()
+                lh = self.att_cam_label.winfo_height()
+                max_w = max(320, min(640, lw - 16)) if lw > 60 else 580
+                max_h = max(240, min(480, lh - 16)) if lh > 60 else 400
+                cw, ch = self._fit_cam_size(img, max_w, max_h)
                 self._cam_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(cw, ch))
                 self.att_cam_label.configure(image=self._cam_ctk_img, text="")
             if st.get("error"):
@@ -1446,7 +1509,12 @@ class AttendanceProApp(ctk.CTk):
                     text_color=C["green"] if st.get("liveness_ok") else C["gold"],
                 )
                 self.att_dwell_bar.set(st.get("dwell_progress", 0.0))
-                self.att_resume_btn.configure(state="normal" if st.get("paused_idle") else "disabled")
+                if st.get("paused_idle"):
+                    if not self.att_resume_btn.winfo_manager():
+                        self.att_resume_btn.pack(side="right")
+                else:
+                    if self.att_resume_btn.winfo_manager():
+                        self.att_resume_btn.pack_forget()
 
                 marked_list = st.get("marked_today_list", [])
                 if len(marked_list) != self._rendered_session_count:
@@ -1474,18 +1542,18 @@ class AttendanceProApp(ctk.CTk):
 
     def _stop_attendance_cam(self):
         self._stop_camera()
-        self.att_cam_label.configure(image="", text="Camera stopped.")
+        self.att_cam_label.configure(image="", text="Camera stopped. Click 'Start Camera' to resume.")
         self.att_status_lbl.configure(text="Stopped", text_color=C["muted"])
         self.att_dwell_bar.set(0)
-        self.att_start_btn.configure(state="normal")
-        self.att_stop_btn.configure(state="disabled")
-        self.att_mark_btn.configure(state="disabled", fg_color="#1E293B")
-        self.att_resume_btn.configure(state="disabled")
+        self.att_stop_btn.pack_forget()
+        self.att_mark_btn.pack_forget()
+        self.att_resume_btn.pack_forget()
+        self.att_start_btn.pack(side="left", padx=(0, 8))
 
     def _resume_attendance_cam(self):
         if self.active_camera is not None:
             self.active_camera.resume_from_idle()
-            self.att_resume_btn.configure(state="disabled")
+            self.att_resume_btn.pack_forget()
 
     def _manual_mark_click(self):
         if self.active_camera is None:

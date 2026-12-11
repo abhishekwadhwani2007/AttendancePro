@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -75,6 +77,37 @@ class TestFrontendSmoke(unittest.TestCase):
                 app.destroy()
             except Exception:
                 pass
+
+    def test_clean_mainloop_shutdown_no_tcl_errors(self):
+        script = f"""
+import tempfile, os
+from unittest.mock import patch
+import db_logic, backend, frontend
+
+with tempfile.TemporaryDirectory() as td:
+    dbp = os.path.join(td, "exit_test.db")
+    with patch("db_logic.DB_PATH", dbp):
+        db_logic.init_db()
+        db_logic.create_user("principal", "Secret#123", "super_admin", "Principal")
+        sess = db_logic.authenticate_user("principal", "Secret#123")
+        cfg = backend.load_config()
+        app = frontend.AttendanceProApp(db_logic, backend, cfg)
+        app.withdraw()
+        app._enter_session(sess)
+        app.show_attendance()
+        app.show_dashboard()
+        app.after(150, app._quit)
+        app.mainloop()
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("RuntimeError", proc.stderr)
+        self.assertNotIn("Tcl_AsyncDelete", proc.stderr)
 
 
 if __name__ == "__main__":

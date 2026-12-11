@@ -824,16 +824,22 @@ class CameraSession:
 
         self._engine = get_face_engine()
         self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._infer_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._infer_thread: threading.Thread | None = None
 
         self._latest_image: Image.Image | None = None
+        self._pending_frame: np.ndarray | None = None
+        self._overlay: dict | None = None
         self._state: dict = {
             "running": False,
             "paused_idle": False,
             "error": None,
             "status_text": "Initializing camera...",
             "status_kind": "info",
+            "frame_seq": 0,
             "matched_student": None,
             "match_score": 0.0,
             "liveness_score": 0.0,
@@ -856,11 +862,13 @@ class CameraSession:
         self._blink_seen_at: float = 0.0
         self._yaw_history: list[float] = []
         self._last_face_at: float = time.monotonic()
+        self._last_enroll_sample_at: float = 0.0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._infer_event.clear()
         if self.mode == "attendance":
             self._gallery = self.db.load_all_face_embeddings(actor=self.actor)
             today = str(datetime.date.today())
@@ -874,6 +882,9 @@ class CameraSession:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._infer_event.set()
+        if self._infer_thread and self._infer_thread.is_alive():
+            self._infer_thread.join(timeout=2.0)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.5)
         with self._lock:
@@ -942,10 +953,17 @@ class CameraSession:
     def _open_capture(self, cam_idx: int):
         if os.name == "nt":
             cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
-            if cap.isOpened():
-                return cap
-            cap.release()
-        return cv2.VideoCapture(cam_idx)
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(cam_idx)
+        else:
+            cap = cv2.VideoCapture(cam_idx)
+        if cap and cap.isOpened():
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            cap.set(cv2.CAP_PROP_FPS, 30)
+        return cap
 
     def _run_loop(self) -> None:
         cap = None
@@ -968,6 +986,57 @@ class CameraSession:
                     else "Scanning for verified student..."
                 )
 
+            self._infer_thread = threading.Thread(
+                target=self._inference_loop, daemon=True, name=f"Infer-{self.mode}"
+            )
+            self._infer_thread.start()
+
+            while not self._stop_event.is_set():
+                with self._lock:
+                    is_paused = self._state["paused_idle"]
+                if is_paused:
+                    time.sleep(0.12)
+                    continue
+
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.02)
+                    continue
+
+                frame = cv2.flip(frame, 1)
+
+                with self._infer_lock:
+                    self._pending_frame = frame.copy()
+                self._infer_event.set()
+
+                with self._lock:
+                    ov = dict(self._overlay) if self._overlay else None
+                if ov and (time.monotonic() - ov.get("ts", 0.0)) <= 0.6:
+                    x1, y1, x2, y2 = ov["coords"]
+                    col = ov["color"]
+                    _draw_rounded_rect(frame, (x1, y1), (x2, y2), col, 2)
+                    cv2.putText(frame, ov["label"], (x1, max(24, y1 - 10)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.62, col, 2)
+
+                self._publish_frame(frame)
+                time.sleep(0.01)
+
+        except Exception as ex:
+            logger.exception("CameraSession error")
+            with self._lock:
+                self._state["error"] = str(ex)
+                self._state["status_text"] = f"Error: {ex}"
+                self._state["status_kind"] = "error"
+        finally:
+            self._stop_event.set()
+            self._infer_event.set()
+            if cap is not None:
+                cap.release()
+            with self._lock:
+                self._state["running"] = False
+
+    def _inference_loop(self) -> None:
+        try:
             cfg = load_config()
             settings = self.db.get_all_settings()
             rec_thresh = float(settings.get("recognition_threshold", 0.45))
@@ -977,44 +1046,44 @@ class CameraSession:
             idle_timeout = max(0.0, float(settings.get("camera_idle_timeout_sec", cfg.get("camera_idle_timeout_sec", 120))))
             auto_mark = settings.get("auto_mark_enabled", "1") == "1"
 
-            frame_counter = 0
             while not self._stop_event.is_set():
+                if not self._infer_event.wait(timeout=0.25):
+                    continue
+                self._infer_event.clear()
+                if self._stop_event.is_set():
+                    break
+
                 with self._lock:
-                    is_paused = self._state["paused_idle"]
-                if is_paused:
-                    time.sleep(0.15)
+                    if self._state["paused_idle"]:
+                        continue
+
+                with self._infer_lock:
+                    frame = self._pending_frame
+                    self._pending_frame = None
+                if frame is None:
                     continue
 
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    time.sleep(0.03)
-                    continue
-
-                frame = cv2.flip(frame, 1)
-                frame_counter += 1
                 now = time.monotonic()
-
                 detections = self._engine.detect_faces(frame, det_thresh=0.50)
 
                 if not detections:
                     self._dwell_student_id = None
                     self._dwell_start = None
                     self._ear_low_frames = 0
-                    if idle_timeout > 0 and (now - self._last_face_at) >= idle_timeout:
-                        with self._lock:
+                    with self._lock:
+                        self._overlay = None
+                        if idle_timeout > 0 and (now - self._last_face_at) >= idle_timeout:
                             self._state["paused_idle"] = True
                             self._state["matched_student"] = None
                             self._state["dwell_progress"] = 0.0
                             self._state["status_text"] = "Camera paused (idle — no face detected)"
                             self._state["status_kind"] = "warning"
-                    else:
-                        with self._lock:
+                        else:
                             self._state["matched_student"] = None
                             self._state["dwell_progress"] = 0.0
                             self._state["liveness_ok"] = False
                             self._state["status_text"] = "Position face inside frame..."
                             self._state["status_kind"] = "info"
-                    self._publish_frame(frame)
                     continue
 
                 self._last_face_at = now
@@ -1051,41 +1120,29 @@ class CameraSession:
 
                 if self.mode == "enroll":
                     if not quality_ok:
-                        _draw_rounded_rect(frame, (x1, y1), (x2, y2), (0, 165, 255), 2)
-                        cv2.putText(frame, quality_msg, (x1, max(24, y1 - 10)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 165, 255), 2)
                         with self._lock:
+                            self._overlay = {"coords": (x1, y1, x2, y2), "color": (0, 165, 255), "label": quality_msg, "ts": now}
                             self._state["liveness_score"] = live_score
                             self._state["liveness_ok"] = False
                             self._state["status_text"] = quality_msg
                             self._state["status_kind"] = "warning"
                     elif not liveness_ok:
-                        _draw_rounded_rect(frame, (x1, y1), (x2, y2), (68, 68, 239), 2)
-                        cv2.putText(frame, f"Spoof / Hold Still ({live_score:.2f})", (x1, max(24, y1 - 10)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (68, 68, 239), 2)
                         with self._lock:
+                            self._overlay = {"coords": (x1, y1, x2, y2), "color": (68, 68, 239), "label": f"Spoof / Hold Still ({live_score:.2f})", "ts": now}
                             self._state["liveness_score"] = live_score
                             self._state["liveness_ok"] = False
                             self._state["status_text"] = "Real live face required for enrollment"
                             self._state["status_kind"] = "error"
                     else:
-                        _draw_rounded_rect(frame, (x1, y1), (x2, y2), (16, 185, 129), 2)
-                        if frame_counter % 4 == 0 and len(self._enroll_embeddings) < self.samples_target:
+                        if (now - self._last_enroll_sample_at) >= 0.22 and len(self._enroll_embeddings) < self.samples_target:
                             emb, aligned = self._engine.extract_embedding(frame, kps)
                             self._enroll_embeddings.append(emb)
+                            self._last_enroll_sample_at = now
                             if self._best_thumb is None or len(self._enroll_embeddings) == self.samples_target // 2:
                                 self._best_thumb = aligned.copy()
                         cnt = len(self._enroll_embeddings)
-                        cv2.putText(
-                            frame,
-                            f"{self.student_name} ({cnt}/{self.samples_target})",
-                            (x1, max(24, y1 - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.65,
-                            (16, 185, 129),
-                            2,
-                        )
                         with self._lock:
+                            self._overlay = {"coords": (x1, y1, x2, y2), "color": (16, 185, 129), "label": f"{self.student_name} ({cnt}/{self.samples_target})", "ts": now}
                             self._state["liveness_score"] = live_score
                             self._state["liveness_ok"] = True
                             self._state["samples_captured"] = cnt
@@ -1109,16 +1166,14 @@ class CameraSession:
                                 self._state["enroll_saved"] = True
                                 self._state["status_text"] = "Face enrollment saved!"
                                 self._state["status_kind"] = "success"
-                            self._publish_frame(frame)
                             if self.on_enroll_complete:
                                 try:
                                     self.on_enroll_complete(self.student_id)
                                 except Exception:
                                     pass
+                            self._stop_event.set()
                             break
-
                 else:
-                    # Attendance mode
                     dwell_pct = 0.0
                     if not quality_ok:
                         self._dwell_student_id = None
@@ -1175,12 +1230,8 @@ class CameraSession:
                                     status_kind = "success" if ok_mark else "warning"
 
                     with self._lock:
+                        self._overlay = {"coords": (x1, y1, x2, y2), "color": box_col, "label": label, "ts": now}
                         self._state["dwell_progress"] = dwell_pct
-
-                    _draw_rounded_rect(frame, (x1, y1), (x2, y2), box_col, 2)
-                    cv2.putText(frame, label, (x1, max(24, y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, box_col, 2)
-
-                    with self._lock:
                         self._state["matched_student"] = matched
                         self._state["match_score"] = float(score)
                         self._state["liveness_score"] = float(live_score)
@@ -1188,27 +1239,17 @@ class CameraSession:
                         self._state["blink_detected"] = bool(blink_recent)
                         self._state["status_text"] = status_txt
                         self._state["status_kind"] = status_kind
-
-                self._publish_frame(frame)
-                time.sleep(0.01)
-
         except Exception as ex:
-            logger.exception("CameraSession error")
+            logger.exception("Inference thread error")
             with self._lock:
                 self._state["error"] = str(ex)
-                self._state["status_text"] = f"Error: {ex}"
-                self._state["status_kind"] = "error"
-        finally:
-            if cap is not None:
-                cap.release()
-            with self._lock:
-                self._state["running"] = False
 
     def _publish_frame(self, frame_bgr: np.ndarray) -> None:
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         img = Image.fromarray(rgb)
         with self._lock:
             self._latest_image = img
+            self._state["frame_seq"] += 1
 
 
 # ── Helpers & Safe Exports ────────────────────────────────────────────────────
